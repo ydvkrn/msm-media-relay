@@ -9,7 +9,7 @@
       "destination": "/api/proxy"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/).*)",
       "destination": "/api/proxy?__p=$1"
     }
   ]
