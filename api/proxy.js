@@ -1,6 +1,4 @@
-export const config = {
-  runtime: "edge",
-};
+const { Readable } = require("stream");
 
 const ALLOWED_HOST_SUFFIXES = [
   "streamvideo.co.in",
@@ -35,20 +33,27 @@ function defaultOriginForHost(hostname) {
   return "https://www.pw.live";
 }
 
-function buildUpstreamHeaders(targetOrigin, range, includeReferer) {
-  const h = new Headers({
+function buildUpstreamHeaders(targetOrigin, range, mode) {
+  const h = {
     "User-Agent": CHROME_UA,
     "Accept": "*/*",
     "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "cross-site",
-  });
-  if (targetOrigin) {
-    h.set("Origin", targetOrigin);
-    if (includeReferer) h.set("Referer", `${targetOrigin}/`);
+  };
+  if (mode === "origin-only" && targetOrigin) {
+    h["Origin"] = targetOrigin;
+    h["Sec-Fetch-Dest"] = "empty";
+    h["Sec-Fetch-Mode"] = "cors";
+    h["Sec-Fetch-Site"] = "cross-site";
+  } else if (mode === "origin-referer" && targetOrigin) {
+    h["Origin"] = targetOrigin;
+    h["Referer"] = `${targetOrigin}/`;
+    h["Sec-Fetch-Dest"] = "empty";
+    h["Sec-Fetch-Mode"] = "cors";
+    h["Sec-Fetch-Site"] = "cross-site";
+  } else if (mode === "referer-only" && targetOrigin) {
+    h["Referer"] = `${targetOrigin}/`;
   }
-  if (range) h.set("Range", range);
+  if (range) h["Range"] = range;
   return h;
 }
 
@@ -64,40 +69,40 @@ function stripParamRaw(searchStr, dropKey) {
   return kept.length ? `?${kept.join("&")}` : "";
 }
 
-export default async function handler(req) {
-  const url = new URL(req.url);
+module.exports = async function handler(req, res) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Range, X-MSM-Relay-Key, X-MSM-Origin");
+  res.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, X-MSM-Final-Url, X-MSM-Relay-Runtime");
+  res.setHeader("X-MSM-Relay-Runtime", "vercel-nodejs");
 
   if (req.method === "OPTIONS") {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-        "Access-Control-Allow-Headers": "Range, X-MSM-Relay-Key, X-MSM-Origin",
-      },
-    });
+    res.status(204).end();
+    return;
   }
 
+  const url = new URL(req.url || "/", "https://localhost");
   const pParam = (url.searchParams.get("__p") || "").replace(/^\/+/, "");
+
   if (!pParam && (url.pathname === "/" || url.pathname === "/health" || url.pathname === "/api/proxy") && !url.searchParams.has("url")) {
-    return new Response(
-      JSON.stringify({ ok: true, service: "msm-vercel-media-relay", ts: Date.now() }),
-      { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } }
-    );
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Cache-Control", "no-store");
+    res.status(200).send(JSON.stringify({ ok: true, service: "msm-vercel-node-relay", ts: Date.now() }));
+    return;
   }
 
-  const requiredSecret = (typeof process !== "undefined" && process.env && process.env.RELAY_SECRET)
-    ? String(process.env.RELAY_SECRET).trim()
-    : "";
+  const requiredSecret = String(process.env.RELAY_SECRET || "").trim();
   if (requiredSecret) {
-    const provided = (req.headers.get("X-MSM-Relay-Key") || "").trim();
+    const provided = String(req.headers["x-msm-relay-key"] || "").trim();
     if (provided !== requiredSecret) {
-      return new Response("Forbidden", { status: 403 });
+      res.status(403).send("Forbidden");
+      return;
     }
   }
 
   if (req.method !== "GET" && req.method !== "HEAD") {
-    return new Response("Method Not Allowed", { status: 405 });
+    res.status(405).send("Method Not Allowed");
+    return;
   }
 
   let targetUrlStr = "";
@@ -118,56 +123,71 @@ export default async function handler(req) {
     parsedTarget = new URL(targetUrlStr);
     if (parsedTarget.protocol !== "https:") throw new Error("https only");
   } catch (_) {
-    return new Response("Bad target URL", { status: 400 });
+    res.status(400).send("Bad target URL");
+    return;
   }
 
   if (!isAllowedHost(parsedTarget.hostname)) {
-    return new Response("Host not allowed", { status: 403 });
+    res.status(403).send("Host not allowed");
+    return;
   }
 
-  const customOrigin = (req.headers.get("X-MSM-Origin") || "").trim().replace(/\/+$/, "");
+  const customOrigin = String(req.headers["x-msm-origin"] || "").trim().replace(/\/+$/, "");
   const targetOrigin = customOrigin || defaultOriginForHost(parsedTarget.hostname);
-  const range = req.headers.get("Range") || "";
+  const range = String(req.headers["range"] || "");
   const method = req.method === "HEAD" ? "HEAD" : "GET";
 
   try {
-    let up = await fetch(parsedTarget.href, {
-      method,
-      headers: buildUpstreamHeaders(targetOrigin, range, false),
-      redirect: "follow",
-    });
-
-    if (up.status === 403) {
-      try { await up.body?.cancel(); } catch (_) {}
+    const modes = ["origin-only", "origin-referer", "referer-only"];
+    let up = null;
+    for (let i = 0; i < modes.length; i++) {
       up = await fetch(parsedTarget.href, {
         method,
-        headers: buildUpstreamHeaders(targetOrigin, range, true),
+        headers: buildUpstreamHeaders(targetOrigin, range, modes[i]),
         redirect: "follow",
       });
+      if (up.status !== 403 || i === modes.length - 1) break;
+      try { await up.body?.cancel(); } catch (_) {}
     }
 
-    const outHeaders = new Headers({
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, X-MSM-Final-Url",
-    });
-
-    for (const hName of ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag"]) {
+    for (const hName of ["content-type", "content-length", "content-range", "accept-ranges", "etag"]) {
       const val = up.headers.get(hName);
-      if (val) outHeaders.set(hName, val);
+      if (val) res.setHeader(hName, val);
     }
 
     if (up.url && /^https:\/\//i.test(up.url)) {
-      outHeaders.set("X-MSM-Final-Url", up.url);
+      res.setHeader("X-MSM-Final-Url", up.url);
     }
 
     const isImmutable = IMMUTABLE_RE.test(parsedTarget.pathname);
-    outHeaders.set("Cache-Control", isImmutable ? "public, max-age=3600" : "no-store");
+    res.setHeader("Cache-Control", isImmutable ? "public, max-age=3600" : "no-store");
 
-    return new Response(method === "HEAD" ? null : up.body, {
-      status: up.status,
-      headers: outHeaders,
-    });
+    if (up.status === 403 && method !== "HEAD") {
+      const errTxt = await up.text().catch(() => "");
+      const titleM = errTxt.match(/<title[^>]*>([^<]{1,120})<\/title>/i);
+      console.log(JSON.stringify({
+        tag: "RELAY_403",
+        host: parsedTarget.hostname,
+        server: up.headers.get("server") || "",
+        cfMitigated: up.headers.get("cf-mitigated") || "",
+        cfRay: up.headers.get("cf-ray") || "",
+        title: titleM ? titleM[1].trim() : "",
+        len: errTxt.length,
+        preview: errTxt.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180)
+      }));
+      res.status(403).send(errTxt);
+      return;
+    }
+
+    res.status(up.status);
+    if (method === "HEAD" || !up.body) {
+      res.end();
+      return;
+    }
+    const nodeStream = Readable.fromWeb(up.body);
+    nodeStream.on("error", () => { try { res.end(); } catch (_) {} });
+    nodeStream.pipe(res);
   } catch (err) {
-    return new Response(`Relay upstream error: ${String(err)}`, { status: 502 });
+    res.status(502).send(`Relay upstream error: ${String(err)}`);
   }
-}
+};
