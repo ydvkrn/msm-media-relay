@@ -1,16 +1,12 @@
 {
   "rewrites": [
     {
-      "source": "/",
+      "source": "/api/proxy",
       "destination": "/api/proxy"
     },
     {
-      "source": "/health",
-      "destination": "/api/proxy"
-    },
-    {
-      "source": "/((?!api/).*)",
-      "destination": "/api/proxy?__p=$1"
+      "source": "/:target(.*)",
+      "destination": "/api/proxy?__p=:target"
     }
   ]
 }
