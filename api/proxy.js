@@ -1,257 +1,220 @@
-const { Readable } = require("stream");
-const { pipeline } = require("stream/promises");
+// S.A.G.E Cloud — Mumbai (bom1) Zero-Limit Edge Media Relay v2.0
+// - Pinned to Mumbai, India (bom1) to bypass USA/GitHub Actions geo-blocks on /api/fetch chunks
+// - True Web ReadableStream pass-through (NO 4.5 MB Vercel Node.js payload limit — streams 8-20 MB chunks cleanly!)
+// - Locked with RELAY_SECRET (X-MSM-Relay-Key) so nobody else can abuse your Vercel bandwidth!
 
-const ALLOWED_HOST_SUFFIXES = [
-  "streamvideo.co.in",
-  "akkistudyx.in",
-  "cloudfront.net",
-  "pw.live",
-  "penpencil.co",
-  "penpencil.live",
-];
+export const config = {
+  runtime: "edge",
+  regions: ["bom1"],
+};
 
-const CHROME_UA =
+const UPSTREAM_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-const IMMUTABLE_RE = /\.(mp4|m4s|m4a|m4v|ts|aac|key|cmfv|cmfa)(\?|$)/i;
-const UPSTREAM_TIMEOUT_MS = 7500;
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, HEAD, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Range, X-MSM-Relay-Key, X-MSM-Origin, Authorization",
+  "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, X-MSM-Chunk-Ok, X-Sage-Relay",
+};
 
-function isAllowedHost(hostname) {
-  const h = String(hostname || "").toLowerCase();
-  if (!h || h === "localhost" || /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(":")) return false;
-  return ALLOWED_HOST_SUFFIXES.some((suf) => h === suf || h.endsWith("." + suf));
+function jsonResp(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...CORS,
+    },
+  });
 }
 
-function defaultOriginForHost(hostname) {
-  const h = String(hostname || "").toLowerCase();
-  if (
-    h === "streamvideo.co.in" ||
-    h.endsWith(".streamvideo.co.in") ||
-    h === "akkistudyx.in" ||
-    h.endsWith(".akkistudyx.in")
-  ) {
-    return "https://pwratna.akkistudyx.in";
+function timingSafeEqual(a, b) {
+  const aa = String(a || "");
+  const bb = String(b || "");
+  if (!aa || aa.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < aa.length; i++) {
+    diff |= aa.charCodeAt(i) ^ bb.charCodeAt(i);
   }
-  return "https://www.pw.live";
+  return diff === 0;
 }
 
-function buildUpstreamHeaders(targetOrigin, range, mode) {
-  const h = {
-    "User-Agent": CHROME_UA,
-    "Accept": "*/*",
+function isSafePublicHost(hostname) {
+  const h = String(hostname || "").trim().toLowerCase();
+  if (!h || !h.includes(".") || h.length > 253) return false;
+  if (h === "localhost" || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".vercel.app")) return false;
+  if (h.includes(":") || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return false;
+  if (!/^[a-z0-9.-]+$/.test(h)) return false;
+  return true;
+}
+
+function extractTargetUrl(reqUrl, bodyJson = null) {
+  if (bodyJson && typeof bodyJson.url === "string" && bodyJson.url.trim()) {
+    return bodyJson.url.trim();
+  }
+  const direct = reqUrl.searchParams.get("url");
+  if (direct && /^https?:\/\//i.test(direct.trim())) {
+    return direct.trim();
+  }
+  let rawPath = reqUrl.searchParams.get("__p") || "";
+  if (!rawPath) {
+    const p = reqUrl.pathname || "";
+    if (p && p !== "/" && !p.startsWith("/api/proxy")) {
+      rawPath = p;
+    }
+  }
+  rawPath = rawPath.replace(/^\/+/, "");
+  if (!rawPath) return "";
+
+  let target = /^https?:\/\//i.test(rawPath) ? rawPath : `https://${rawPath}`;
+  // Preserve all original target query parameters (except internal __p)
+  const fwdParams = new URLSearchParams();
+  for (const [k, v] of reqUrl.searchParams.entries()) {
+    if (k === "__p") continue;
+    fwdParams.append(k, v);
+  }
+  const qs = fwdParams.toString();
+  if (qs) {
+    target += (target.includes("?") ? "&" : "?") + qs;
+  }
+  return target;
+}
+
+function buildHeaders(rangeHdr, { referer = "", origin = "" } = {}) {
+  const h = new Headers({
+    "User-Agent": UPSTREAM_UA,
+    Accept: "*/*",
     "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-    // Force identity so Node undici never decompresses gzip while leaving compressed Content-Length!
-    "Accept-Encoding": "identity",
-  };
-  if (mode === "origin-referer" && targetOrigin) {
-    h["Origin"] = targetOrigin;
-    h["Referer"] = `${targetOrigin}/`;
-    h["Sec-Fetch-Dest"] = "empty";
-    h["Sec-Fetch-Mode"] = "cors";
-    h["Sec-Fetch-Site"] = "cross-site";
-  } else if (mode === "origin-only" && targetOrigin) {
-    h["Origin"] = targetOrigin;
-    h["Sec-Fetch-Dest"] = "empty";
-    h["Sec-Fetch-Mode"] = "cors";
-    h["Sec-Fetch-Site"] = "cross-site";
-  } else if (mode === "referer-only" && targetOrigin) {
-    h["Referer"] = `${targetOrigin}/`;
-  }
-  if (range) h["Range"] = range;
+  });
+  if (referer) h.set("Referer", referer);
+  if (origin) h.set("Origin", origin);
+  if (rangeHdr) h.set("Range", rangeHdr);
   return h;
 }
 
-function stripParamRaw(searchStr, dropKey) {
-  const raw = String(searchStr || "").replace(/^\?/, "");
-  if (!raw) return "";
-  const kept = raw.split("&").filter((part) => {
-    if (!part) return false;
-    const eq = part.indexOf("=");
-    const k = eq >= 0 ? part.slice(0, eq) : part;
-    return k !== dropKey;
-  });
-  return kept.length ? `?${kept.join("&")}` : "";
-}
-
-async function fetchWithTimeout(urlStr, opts, timeoutMs = UPSTREAM_TIMEOUT_MS) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    return await fetch(urlStr, { ...opts, signal: ctrl.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-module.exports = async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Range, X-MSM-Relay-Key, X-MSM-Origin");
-  res.setHeader(
-    "Access-Control-Expose-Headers",
-    "Content-Length, Content-Range, Accept-Ranges, X-MSM-Final-Url, X-MSM-Relay-Runtime, X-MSM-Cf-Mitigated"
-  );
-  res.setHeader("X-MSM-Relay-Runtime", "vercel-nodejs-v2");
-
-  if (req.method === "OPTIONS") {
-    res.status(204).end();
-    return;
+export default async function handler(request) {
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS });
   }
 
-  const url = new URL(req.url || "/", "https://localhost");
-  let pParam = String(url.searchParams.get("__p") || "").replace(/^\/+/, "");
-  if (pParam.includes("%2F") || pParam.includes("%2f")) {
-    try { pParam = decodeURIComponent(pParam).replace(/^\/+/, ""); } catch (_) {}
-  }
-
+  const reqUrl = new URL(request.url);
+  const rawPathCheck = (reqUrl.searchParams.get("__p") || "").replace(/^\/+/, "");
   if (
-    !pParam &&
-    (url.pathname === "/" || url.pathname === "/health" || url.pathname === "/api/proxy") &&
-    !url.searchParams.has("url")
+    request.method === "GET" &&
+    (reqUrl.searchParams.get("health") === "1" || (!rawPathCheck && !reqUrl.searchParams.get("url") && (reqUrl.pathname === "/" || reqUrl.pathname === "/api/proxy")))
   ) {
-    res.setHeader("Content-Type", "application/json");
-    res.setHeader("Cache-Control", "no-store");
-    res.status(200).send(
-      JSON.stringify({
-        ok: true,
-        service: "msm-vercel-node-relay-v2",
-        locked: Boolean(String(process.env.RELAY_SECRET || "").trim()),
-        ts: Date.now(),
-      })
-    );
-    return;
+    return jsonResp({
+      ok: true,
+      service: "sage-mumbai-relay",
+      version: "2.0-edge-stream",
+      region: "bom1",
+      authConfigured: Boolean((process.env.RELAY_SECRET || process.env.MSM_RELAY_KEY || "").trim()),
+    });
   }
 
-  const requiredSecret = String(process.env.RELAY_SECRET || "").trim();
-  if (requiredSecret) {
-    const provided = String(req.headers["x-msm-relay-key"] || "").trim();
-    if (provided !== requiredSecret) {
-      res.status(403).send("Forbidden");
-      return;
-    }
+  if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "POST") {
+    return jsonResp({ ok: false, error: "Method not allowed" }, 405);
   }
 
-  if (req.method !== "GET" && req.method !== "HEAD") {
-    res.status(405).send("Method Not Allowed");
-    return;
-  }
-
-  let targetUrlStr = "";
-  if (url.searchParams.has("url")) {
-    targetUrlStr = String(url.searchParams.get("url") || "").trim();
-  } else if (pParam && pParam.includes("/")) {
-    const cleanSearch = stripParamRaw(url.search, "__p");
-    targetUrlStr = /^https?:\/\//i.test(pParam)
-      ? `${pParam}${pParam.includes("?") ? "" : cleanSearch}`
-      : `https://${pParam}${cleanSearch}`;
-  } else {
-    const stripped = url.pathname.replace(/^\/+/, "");
-    if (stripped && !stripped.startsWith("api/") && stripped.includes("/")) {
-      targetUrlStr = `https://${stripped}${url.search}`;
+  // Strict Relay Key Lock (prevents public leeching of your 100 GB Vercel quota!)
+  const expectedSecret = (process.env.RELAY_SECRET || process.env.MSM_RELAY_KEY || "").trim();
+  if (expectedSecret) {
+    const hdrKey = (request.headers.get("X-MSM-Relay-Key") || "").trim();
+    const authHdr = (request.headers.get("Authorization") || "").trim();
+    const bearerKey = /^Bearer\s+/i.test(authHdr) ? authHdr.replace(/^Bearer\s+/i, "").trim() : "";
+    const provided = hdrKey || bearerKey;
+    if (!provided || !timingSafeEqual(provided, expectedSecret)) {
+      return jsonResp({ ok: false, error: "Unauthorized relay key" }, 403);
     }
   }
 
-  let parsedTarget;
-  try {
-    parsedTarget = new URL(targetUrlStr);
-    if (parsedTarget.protocol !== "https:") throw new Error("https only");
-  } catch (_) {
-    res.status(400).send("Bad target URL");
-    return;
-  }
-
-  if (!isAllowedHost(parsedTarget.hostname)) {
-    res.status(403).send("Host not allowed");
-    return;
-  }
-
-  const customOrigin = String(req.headers["x-msm-origin"] || "").trim().replace(/\/+$/, "");
-  const targetOrigin = customOrigin || defaultOriginForHost(parsedTarget.hostname);
-  const range = String(req.headers["range"] || "");
-  const method = req.method === "HEAD" ? "HEAD" : "GET";
-
-  try {
-    // Try most compatible browser header set first; abort immediately if Cloudflare WAF challenge triggers!
-    const modes = ["origin-referer", "origin-only", "clean"];
-    let up = null;
-    for (let i = 0; i < modes.length; i++) {
-      up = await fetchWithTimeout(
-        parsedTarget.href,
-        {
-          method,
-          headers: buildUpstreamHeaders(targetOrigin, range, modes[i]),
-          redirect: "follow",
-        },
-        UPSTREAM_TIMEOUT_MS
-      );
-      const cfMitigated = up.headers.get("cf-mitigated") || "";
-      if (up.status !== 403 || cfMitigated || i === modes.length - 1) break;
-      try { await up.body?.cancel(); } catch (_) {}
-    }
-
-    const cfMitigated = up.headers.get("cf-mitigated") || "";
-    if (cfMitigated) {
-      res.setHeader("X-MSM-Cf-Mitigated", cfMitigated);
-    }
-
-    const hasContentEncoding = Boolean(up.headers.get("content-encoding"));
-    for (const hName of ["content-type", "content-range", "accept-ranges", "etag"]) {
-      const val = up.headers.get(hName);
-      if (val) res.setHeader(hName, val);
-    }
-    // Only copy Content-Length when upstream was NOT compressed (avoids ERR_CONTENT_LENGTH_MISMATCH!)
-    if (!hasContentEncoding) {
-      const cl = up.headers.get("content-length");
-      if (cl) res.setHeader("content-length", cl);
-    }
-
-    if (up.url && /^https:\/\//i.test(up.url)) {
-      res.setHeader("X-MSM-Final-Url", up.url);
-    }
-
-    const isImmutable = IMMUTABLE_RE.test(parsedTarget.pathname);
-    res.setHeader("Cache-Control", isImmutable ? "public, max-age=3600" : "no-store");
-
-    if (up.status === 403 && method !== "HEAD") {
-      const errTxt = await up.text().catch(() => "");
-      const titleM = errTxt.match(/<title[^>]*>([^<]{1,120})<\/title>/i);
-      console.log(
-        JSON.stringify({
-          tag: "RELAY_403",
-          host: parsedTarget.hostname,
-          server: up.headers.get("server") || "",
-          cfMitigated,
-          cfRay: up.headers.get("cf-ray") || "",
-          title: titleM ? titleM[1].trim() : "",
-          len: errTxt.length,
-          preview: errTxt.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180),
-        })
-      );
-      res.status(403).send(errTxt);
-      return;
-    }
-
-    res.status(up.status);
-    if (method === "HEAD" || !up.body) {
-      res.end();
-      return;
-    }
-
-    // CRITICAL FIX: Await pipeline() so Vercel does NOT freeze/kill the function before streaming finishes!
-    const nodeStream = Readable.fromWeb(up.body);
+  let bodyJson = null;
+  if (request.method === "POST") {
     try {
-      await pipeline(nodeStream, res);
+      bodyJson = await request.json();
     } catch (_) {
-      if (!res.writableEnded) {
-        try { res.end(); } catch (__) {}
-      }
-    }
-  } catch (err) {
-    const isTimeout = err && err.name === "AbortError";
-    if (!res.headersSent) {
-      res.status(isTimeout ? 504 : 502).send(isTimeout ? "Relay upstream timeout" : `Relay upstream error: ${String(err)}`);
-    } else if (!res.writableEnded) {
-      try { res.end(); } catch (_) {}
+      return jsonResp({ ok: false, error: "Invalid JSON body" }, 400);
     }
   }
-};
+
+  const targetStr = extractTargetUrl(reqUrl, bodyJson);
+  let targetUrl;
+  try {
+    targetUrl = new URL(targetStr);
+  } catch (_) {
+    return jsonResp({ ok: false, error: "Invalid target URL" }, 400);
+  }
+
+  if (targetUrl.protocol !== "https:" || !isSafePublicHost(targetUrl.hostname)) {
+    return jsonResp({ ok: false, error: "Target host not allowed" }, 403);
+  }
+
+  const rangeHdr = request.headers.get("Range") || "";
+  const customOrigin = (request.headers.get("X-MSM-Origin") || "").trim().replace(/\/+$/, "");
+  const isCf = /(?:^|\.)cloudfront\.net$/i.test(targetUrl.hostname);
+
+  const attempts = [];
+  if (customOrigin) {
+    attempts.push({ tag: "custom-ref", referer: `${customOrigin}/`, origin: customOrigin });
+  }
+  if (isCf) {
+    attempts.push({ tag: "cf-pw", referer: "https://www.pw.live/", origin: "https://www.pw.live" });
+    attempts.push({ tag: "cf-bare", referer: "", origin: "" });
+  } else {
+    attempts.push({ tag: "bom-bare", referer: "", origin: "" });
+    attempts.push({ tag: "bom-pw", referer: "https://www.pw.live/", origin: "https://www.pw.live" });
+    attempts.push({ tag: "bom-self", referer: `${targetUrl.origin}/`, origin: targetUrl.origin });
+  }
+
+  let lastStatus = 502;
+  const diag = [];
+
+  for (const att of attempts) {
+    try {
+      const up = await fetch(targetUrl.href, {
+        method: request.method === "HEAD" ? "HEAD" : "GET",
+        headers: buildHeaders(rangeHdr, att),
+        redirect: "follow",
+      });
+
+      if (up.ok || up.status === 206) {
+        const ct = (up.headers.get("Content-Type") || "").toLowerCase();
+        if (ct.includes("text/html")) {
+          lastStatus = 403;
+          diag.push(`${att.tag}:html`);
+          try { await up.body?.cancel?.(); } catch (_) {}
+          continue;
+        }
+        const outH = new Headers(CORS);
+        for (const hName of ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"]) {
+          const val = up.headers.get(hName);
+          if (val) outH.set(hName, val);
+        }
+        if (!outH.has("Content-Type")) outH.set("Content-Type", "application/octet-stream");
+        outH.set("X-MSM-Chunk-Ok", "1");
+        outH.set("X-Sage-Relay", `vercel-bom1:${att.tag}`);
+        outH.set("Cache-Control", "no-store");
+        return new Response(request.method === "HEAD" ? null : up.body, {
+          status: up.status,
+          headers: outH,
+        });
+      }
+
+      lastStatus = up.status;
+      diag.push(`${att.tag}:${up.status}`);
+      try { await up.body?.cancel?.(); } catch (_) {}
+    } catch (err) {
+      diag.push(`${att.tag}:err`);
+    }
+  }
+
+  return jsonResp(
+    {
+      ok: false,
+      error: `Mumbai relay fetch failed (HTTP ${lastStatus}) [${diag.join(",")}]`,
+      region: "bom1",
+    },
+    lastStatus >= 400 ? lastStatus : 502
+  );
+}
