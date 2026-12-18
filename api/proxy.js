@@ -6,6 +6,8 @@ const ALLOWED_HOST_SUFFIXES = [
   "cloudfront.net",
   "pw.live",
   "penpencil.co",
+  "https://studyx1.pages.dev",
+  "https://spiderman.sage.run.place",
   "penpencil.live",
 ];
 
