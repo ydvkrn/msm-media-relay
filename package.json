@@ -1,6 +1,6 @@
 {
-  "name": "msm-mumbai-relay",
-  "version": "2.0.0",
+  "name": "sage-mumbai-relay",
+  "version": "1.0.0",
   "private": true,
-  "type": "module"
+  "description": "Private Mumbai (bom1) Edge streaming relay for MSM Study & S.A.G.E Cloud"
 }
