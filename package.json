@@ -1,8 +1,5 @@
 {
   "name": "sage-mumbai-relay",
-  "version": "2.0.0",
-  "private": true,
-  "engines": {
-    "node": "20.x"
-  }
+  "version": "2.1.0",
+  "private": true
 }
