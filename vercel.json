@@ -1,17 +1,18 @@
 {
-  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "version": 2,
+  "regions": [
+    "bom1"
+  ],
+  "functions": {
+    "api/relay.js": {
+      "maxDuration": 30,
+      "memory": 512
+    }
+  },
   "rewrites": [
     {
-      "source": "/health",
-      "destination": "/api/proxy?__mode=health"
-    },
-    {
-      "source": "/api/proxy/:rest*",
-      "destination": "/api/proxy?__target=:rest*"
-    },
-    {
-      "source": "/:rest*",
-      "destination": "/api/proxy?__target=:rest*"
+      "source": "/:path*",
+      "destination": "/api/relay?__r=:path*"
     }
   ]
 }
