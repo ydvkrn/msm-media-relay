@@ -36,9 +36,20 @@ const ALLOWED_HOST_SUFFIXES = [
   "pages.dev"
 ];
 
+function cleanSecretToken(val) {
+  return String(val || "").trim().replace(/^["']+|["']+$/g, "").trim();
+}
+
+function getConfiguredSecrets() {
+  return String(process.env.RELAY_SECRET || "")
+    .split(/[,\n]+/)
+    .map(cleanSecretToken)
+    .filter(Boolean);
+}
+
 function timingSafeMatch(a, b) {
-  const aa = Buffer.from(String(a || ""), "utf8");
-  const bb = Buffer.from(String(b || ""), "utf8");
+  const aa = Buffer.from(cleanSecretToken(a), "utf8");
+  const bb = Buffer.from(cleanSecretToken(b), "utf8");
   if (aa.length === 0 || aa.length !== bb.length) return false;
   return crypto.timingSafeEqual(aa, bb);
 }
@@ -141,21 +152,23 @@ module.exports = async function handler(req, res) {
     res.end(
       JSON.stringify({
         ok: true,
-        service: "sage-mumbai-relay-v2",
+        service: "sage-mumbai-relay-v2.2",
         region: process.env.VERCEL_REGION || "bom1",
         runtime: "nodejs",
-        secretConfigured: Boolean(String(process.env.RELAY_SECRET || "").trim()),
+        secretConfigured: getConfiguredSecrets().length > 0,
+        secretCount: getConfiguredSecrets().length,
         upstream: UPSTREAM_SP_ORIGIN
       })
     );
     return;
   }
 
-  // Mandatory Relay Secret Gate (blocks unauthorized public traffic)
-  const expectedSecret = String(process.env.RELAY_SECRET || "").trim();
-  if (expectedSecret) {
-    const provided = String(req.headers["x-msm-relay-key"] || "").trim();
-    if (!timingSafeMatch(provided, expectedSecret)) {
+  // Mandatory Relay Secret Gate (supports quote-stripped & comma-separated secrets)
+  const expectedSecrets = getConfiguredSecrets();
+  if (expectedSecrets.length > 0) {
+    const provided = cleanSecretToken(req.headers["x-msm-relay-key"]);
+    const authorized = Boolean(provided && expectedSecrets.some((sec) => timingSafeMatch(provided, sec)));
+    if (!authorized) {
       res.statusCode = 403;
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       res.setHeader("Cache-Control", "no-store");
@@ -230,38 +243,87 @@ module.exports = async function handler(req, res) {
   const customOrigin = String(req.headers["x-msm-origin"] || "").trim().replace(/\/+$/, "");
   const isSpTarget = relayMode === "sp-mirror" || /(?:^|\.)studyparcham\.in$/i.test(parsedTarget.hostname);
   const isCfTarget = /(?:^|\.)cloudfront\.net$/i.test(parsedTarget.hostname);
-
-  if (customOrigin && /^https?:\/\//i.test(customOrigin)) {
-    fwdHeaders["Origin"] = customOrigin;
-    fwdHeaders["Referer"] = `${customOrigin}/`;
-  } else if (isSpTarget) {
-    fwdHeaders["Origin"] = UPSTREAM_SP_ORIGIN;
-    fwdHeaders["Referer"] = `${UPSTREAM_SP_ORIGIN}/`;
-  } else if (isCfTarget) {
-    fwdHeaders["Origin"] = "https://www.pw.live";
-    fwdHeaders["Referer"] = "https://www.pw.live/";
-  }
-
   const method = String(req.method || "GET").toUpperCase();
   const bodyBuf = await readRawBody(req);
 
-  const ctrl = new AbortController();
-  const timeoutMs = Number(process.env.RELAY_TIMEOUT_MS || 22000);
-  const timer = setTimeout(() => ctrl.abort(), Math.max(5000, Math.min(28000, timeoutMs)));
+  // Ordered header profiles: on StudyParcham GET/HEAD, try clean headers first (matches working api/proxy.js!),
+  // then Referer-only, then PW origin fallback if upstream returns 403/502/503.
+  let headerProfiles;
+  if (customOrigin && /^https?:\/\//i.test(customOrigin)) {
+    headerProfiles = [
+      { tag: "custom-ref", headers: { ...fwdHeaders, Origin: customOrigin, Referer: `${customOrigin}/` } },
+      { tag: "clean", headers: { ...fwdHeaders } }
+    ];
+  } else if (isSpTarget && (method === "GET" || method === "HEAD")) {
+    headerProfiles = [
+      { tag: "sp-clean", headers: { ...fwdHeaders } },
+      { tag: "sp-ref", headers: { ...fwdHeaders, Referer: `${UPSTREAM_SP_ORIGIN}/` } },
+      { tag: "sp-pw", headers: { ...fwdHeaders, Origin: "https://www.pw.live", Referer: "https://www.pw.live/" } }
+    ];
+  } else if (isSpTarget) {
+    headerProfiles = [
+      { tag: "sp-post", headers: { ...fwdHeaders, Origin: UPSTREAM_SP_ORIGIN, Referer: `${UPSTREAM_SP_ORIGIN}/` } }
+    ];
+  } else if (isCfTarget) {
+    headerProfiles = [
+      { tag: "cf-pw", headers: { ...fwdHeaders, Origin: "https://www.pw.live", Referer: "https://www.pw.live/" } },
+      { tag: "cf-clean", headers: { ...fwdHeaders } }
+    ];
+  } else {
+    headerProfiles = [
+      { tag: "clean", headers: { ...fwdHeaders } },
+      { tag: "pw-ref", headers: { ...fwdHeaders, Origin: "https://www.pw.live", Referer: "https://www.pw.live/" } }
+    ];
+  }
+
+  const totalTimeoutMs = Math.max(6000, Math.min(26000, Number(process.env.RELAY_TIMEOUT_MS || 22000)));
+  const deadlineAt = Date.now() + totalTimeoutMs;
+  let up = null;
+  let winProfile = headerProfiles[0].tag;
+  let lastFetchErr = null;
 
   try {
-    const up = await fetch(parsedTarget.href, {
-      method,
-      headers: fwdHeaders,
-      body: bodyBuf,
-      redirect: "follow",
-      signal: ctrl.signal
-    });
-    clearTimeout(timer);
+    for (let pi = 0; pi < headerProfiles.length; pi++) {
+      const remMs = deadlineAt - Date.now();
+      if (remMs < 1500) break;
+      const prof = headerProfiles[pi];
+      const hasNext = pi < headerProfiles.length - 1;
+      const perTryMs = hasNext ? Math.min(12000, remMs) : remMs;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), perTryMs);
+      try {
+        const cand = await fetch(parsedTarget.href, {
+          method,
+          headers: prof.headers,
+          body: bodyBuf,
+          redirect: "follow",
+          signal: ctrl.signal
+        });
+        clearTimeout(timer);
+        if (cand.ok || cand.status === 206 || !hasNext || ![403, 502, 503].includes(cand.status)) {
+          if (up && up.body && !up.bodyUsed) { try { up.body.cancel().catch(() => {}); } catch (_) {} }
+          up = cand;
+          winProfile = prof.tag;
+          break;
+        }
+        if (up && up.body && !up.bodyUsed) { try { up.body.cancel().catch(() => {}); } catch (_) {} }
+        up = cand;
+        winProfile = prof.tag;
+      } catch (err) {
+        clearTimeout(timer);
+        lastFetchErr = err;
+        if (!hasNext) break;
+      }
+    }
+
+    if (!up) {
+      throw lastFetchErr || new Error("Upstream fetch failed");
+    }
 
     res.statusCode = up.status;
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Relay-Mode", relayMode);
+    res.setHeader("X-Relay-Profile", winProfile);
     if (up.url && up.url !== parsedTarget.href) {
       res.setHeader("X-MSM-Final-Url", up.url);
     }
@@ -289,7 +351,6 @@ module.exports = async function handler(req, res) {
     });
     nodeStream.pipe(res);
   } catch (err) {
-    clearTimeout(timer);
     const isTimeout = err && (err.name === "AbortError" || /abort/i.test(String(err.message || "")));
     res.statusCode = isTimeout ? 504 : 502;
     res.setHeader("Content-Type", "application/json; charset=utf-8");
