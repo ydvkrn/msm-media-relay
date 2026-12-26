@@ -1,14 +1,12 @@
-# S.A.G.E Mumbai AWS Relay v2.0 (Vercel `bom1`)
+# S.A.G.E Mumbai Edge Relay v2.4 (Vercel Edge Runtime · `bom1`)
 
-Zero-Cloudflare-ASN India Relay (AWS Mumbai `ap-south-1`).
+Pure Edge Runtime Mumbai India Relay — removes Node.js Serverless (`api/relay.js`) so heavy video segments do not burn Vercel's 10 GB Serverless Fast Origin Transfer limit.
 
-## Deploy (30 Seconds — Free Tier)
-1. Upload these 3 files (`api/relay.js`, `vercel.json`, `package.json`) to a GitHub repo (or update your existing Mumbai Vercel Relay repo).
+## Deploy on Vercel (30 Seconds)
+1. Upload `api/proxy.js`, `vercel.json`, `package.json`, `README.md` to your GitHub repo (delete old `api/relay.js` if present).
 2. In **Vercel -> Project Settings -> Environment Variables**, set:
-   - `RELAY_SECRET` = *(exact same value as `RELAY_SECRET` in MSM Study Cloudflare Pages)*
+   - `RELAY_SECRET` = *(exact same value as `MSM_RELAY_KEY` in GitHub Secrets)*
 3. Redeploy on Vercel.
-4. Open `https://<your-project>.vercel.app/health` -> should show `"ok": true, "region": "bom1", "secretConfigured": true`.
-5. Open **MSM Study Admin Panel -> Diagnostics & Maintenance**:
-   - Paste `https://<your-project>.vercel.app` into **Primary Relay Origin (StudyParcham)**
-   - Paste `https://<your-project>.vercel.app` into **Own Private Media Proxy (Optional)**
-   - Click **Save Domains & Ping** (takes effect in seconds — zero Cloudflare redeploy!).
+4. Open `https://<your-project>.vercel.app/health` -> should show:
+   `"ok": true, "service": "sage-mumbai-edge-v2.4", "region": "bom1", "runtime": "edge", "secretConfigured": true`
+5. Keep this URL ONLY in GitHub `PROXY_BASE` (not in MSM Study Admin Panel) so website viewers don't consume your backup quota.

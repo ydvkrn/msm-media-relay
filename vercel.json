@@ -1,18 +1,9 @@
 {
   "version": 2,
-  "regions": [
-    "bom1"
-  ],
-  "functions": {
-    "api/relay.js": {
-      "maxDuration": 30,
-      "memory": 512
-    }
-  },
   "rewrites": [
     {
       "source": "/:path*",
-      "destination": "/api/relay?__r=:path*"
+      "destination": "/api/proxy?__target=:path*"
     }
   ]
 }
