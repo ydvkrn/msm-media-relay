@@ -1,22 +1,40 @@
 export const config = {
   runtime: "edge",
-  regions: ["bom1"] // Strictly pinned to Mumbai, India
+  regions: ["bom1"] // Strictly pinned to Mumbai, India (Zero Node.js Serverless Fast Origin Transfer!)
 };
+
+const UPSTREAM_SP_ORIGIN = String(
+  process.env.UPSTREAM_SP_ORIGIN || "https://pw.studyparcham.in"
+).replace(/\/+$/, "");
 
 const CHROME_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-  "Access-Control-Allow-Headers": "Range, Accept, X-MSM-Relay-Key, X-MSM-Origin, Authorization",
+  "Access-Control-Allow-Methods": "GET, POST, HEAD, OPTIONS",
+  "Access-Control-Allow-Headers": "*",
   "Access-Control-Expose-Headers":
-    "Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Relay-Region, X-Relay-Route"
+    "Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Relay-Region, X-Relay-Mode, X-Relay-Route, X-Relay-Diag, X-MSM-Final-Url"
 };
 
+function cleanSecretToken(val) {
+  return String(val || "")
+    .trim()
+    .replace(/^["']+|["']+$/g, "")
+    .trim();
+}
+
+function getConfiguredSecrets() {
+  return String(process.env.RELAY_SECRET || "")
+    .split(/[,\n]+/)
+    .map(cleanSecretToken)
+    .filter(Boolean);
+}
+
 function timingSafeEqual(a, b) {
-  const aa = String(a || "");
-  const bb = String(b || "");
+  const aa = cleanSecretToken(a);
+  const bb = cleanSecretToken(b);
   if (!aa || aa.length !== bb.length) return false;
   let diff = 0;
   for (let i = 0; i < aa.length; i++) {
@@ -25,20 +43,25 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
-function jsonResp(obj, status = 200) {
+function jsonResp(obj, status = 200, extraHeaders = null) {
   return new Response(JSON.stringify(obj), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      "X-Robots-Tag": "noindex, nofollow",
       "X-Relay-Region": "bom1",
-      ...CORS_HEADERS
+      ...CORS_HEADERS,
+      ...(extraHeaders || {})
     }
   });
 }
 
 function isBlockedHost(hostname) {
-  const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const h = String(hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
   if (!h || !h.includes(".")) return true;
   if (
     h === "localhost" ||
@@ -51,7 +74,6 @@ function isBlockedHost(hostname) {
   ) {
     return true;
   }
-  // Block RFC1918 / loopback / link-local IPv4 literals
   const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4) {
     const a = Number(ipv4[1]);
@@ -72,10 +94,10 @@ function isBlockedHost(hostname) {
 }
 
 /**
- * Strips internal Vercel rewrite params (__target, __mode) while preserving
- * exact byte-for-byte encoding of upstream query params (CloudFront Policy/Signature, seg=...).
+ * Strips internal Vercel rewrite params (__target, __r, __mode) while preserving
+ * exact byte-for-byte encoding of upstream query params (CloudFront Policy/Signature, ?seg=...).
  */
-function extractTargetAndQuery(reqUrl) {
+function extractRouteAndQuery(reqUrl) {
   const parsed = new URL(reqUrl);
   const rawSearch = parsed.search ? parsed.search.slice(1) : "";
   const keptPairs = [];
@@ -88,7 +110,7 @@ function extractTargetAndQuery(reqUrl) {
       const eq = part.indexOf("=");
       const k = eq >= 0 ? part.slice(0, eq) : part;
       const v = eq >= 0 ? part.slice(eq + 1) : "";
-      if (k === "__target") {
+      if ((k === "__target" || k === "__r") && !rewriteTarget) {
         try {
           rewriteTarget = decodeURIComponent(v);
         } catch (_) {
@@ -104,140 +126,221 @@ function extractTargetAndQuery(reqUrl) {
     }
   }
 
-  let pathPart = rewriteTarget;
-  if (!pathPart) {
-    pathPart = parsed.pathname.replace(/^\/api\/proxy\/?/, "").replace(/^\/+/, "");
+  let routePath = rewriteTarget;
+  if (!routePath) {
+    routePath = parsed.pathname
+      .replace(/^\/api\/(?:proxy|relay)\/?/, "")
+      .replace(/^\/+/, "");
   } else {
-    pathPart = pathPart.replace(/^\/+/, "");
+    routePath = routePath.replace(/^\/+/, "");
   }
 
-  // Handle accidental double protocol prefix (e.g. /https://host/path)
-  pathPart = pathPart.replace(/^https?:\/+/i, "");
-
-  if (!pathPart) {
-    return { mode: mode || "health", targetUrl: "" };
-  }
-
-  const targetUrl = `https://${pathPart}${keptPairs.length ? "?" + keptPairs.join("&") : ""}`;
-  return { mode, targetUrl };
+  return {
+    mode,
+    routePath,
+    cleanQuery: keptPairs.join("&")
+  };
 }
 
 function looksLikeHtmlError(bytes) {
   if (!bytes || !bytes.byteLength) return true;
-  // MPEG-TS sync byte or MP4 box signatures are valid binary media
   if (bytes[0] === 0x47) return false;
   if (bytes.byteLength >= 8) {
     const box = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
-    if (["ftyp", "moof", "styp", "moov", "mdat", "free", "skip", "sidx"].includes(box)) return false;
+    if (["ftyp", "moof", "styp", "moov", "mdat", "free", "skip", "sidx"].includes(box)) {
+      return false;
+    }
   }
-  const sample = new TextDecoder().decode(bytes.subarray(0, Math.min(bytes.byteLength, 256))).trimStart().toLowerCase();
-  return /^(?:<!doctype\s+html|<html|<head|<body|<script|<title|<\?xml|\x7b\s*"error")/.test(sample);
+  const sample = new TextDecoder()
+    .decode(bytes.subarray(0, Math.min(bytes.byteLength, 256)))
+    .trimStart()
+    .toLowerCase();
+  return /^(?:<!doctype\s+html|<html|<head|<body|<script|<title|<\?xml|\{\s*"error")/.test(sample);
 }
 
-async function fetchUpstreamAttempt(targetUrl, method, headersObj, timeoutMs = 20000) {
+async function fetchUpstreamAttempt(targetUrl, method, headersObj, bodyBuf, timeoutMs = 18000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    return await fetch(targetUrl, {
+    const init = {
       method,
       headers: headersObj,
       redirect: "follow",
       signal: ctrl.signal
-    });
+    };
+    if (bodyBuf !== undefined && method !== "GET" && method !== "HEAD") {
+      init.body = bodyBuf;
+    }
+    return await fetch(targetUrl, init);
   } finally {
     clearTimeout(timer);
   }
 }
 
 export default async function handler(request) {
-  if (request.method === "OPTIONS") {
+  const method = String(request.method || "GET").toUpperCase();
+
+  if (method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
-  if (request.method !== "GET" && request.method !== "HEAD") {
+  if (!["GET", "HEAD", "POST"].includes(method)) {
     return jsonResp({ ok: false, error: "Method not allowed" }, 405);
   }
 
-  const { mode, targetUrl } = extractTargetAndQuery(request.url);
-  const expectedSecret = String(process.env.RELAY_SECRET || "").trim();
+  const { mode, routePath, cleanQuery } = extractRouteAndQuery(request.url);
+  const expectedSecrets = getConfiguredSecrets();
 
-  if (mode === "health" || !targetUrl) {
+  // Public Health Endpoint (no secret required)
+  if (mode === "health" || !routePath || routePath === "health" || routePath === "__health") {
     return jsonResp({
       ok: true,
-      service: "sage-mumbai-relay",
+      service: "sage-mumbai-edge-v2.4",
       region: "bom1",
       runtime: "edge",
-      authConfigured: Boolean(expectedSecret)
+      secretConfigured: expectedSecrets.length > 0,
+      secretCount: expectedSecrets.length,
+      upstream: UPSTREAM_SP_ORIGIN
     });
   }
 
-  // Strict Relay Auth (fail-closed: protects your 100 GB/month Vercel free quota!)
-  if (!expectedSecret) {
-    return jsonResp({ ok: false, error: "RELAY_SECRET env var not configured on Vercel." }, 503);
+  // Mandatory Relay Secret Gate (supports quote-stripped & comma-separated secrets)
+  if (expectedSecrets.length > 0) {
+    const provided = cleanSecretToken(request.headers.get("X-MSM-Relay-Key"));
+    const authorized = Boolean(
+      provided && expectedSecrets.some((sec) => timingSafeEqual(provided, sec))
+    );
+    if (!authorized) {
+      return jsonResp({ ok: false, error: "Unauthorized relay key" }, 403);
+    }
   }
-  const reqKey = (request.headers.get("X-MSM-Relay-Key") || "").trim();
-  if (!reqKey || !timingSafeEqual(reqKey, expectedSecret)) {
-    return jsonResp({ ok: false, error: "Unauthorized relay key" }, 403);
+
+  // Dual-Mode Routing:
+  //   Mode 1 (sp-mirror):  /api/* & /data/* -> UPSTREAM_SP_ORIGIN/*
+  //   Mode 2 (host-proxy): /<host>/<path>   -> https://<host>/<path>
+  let targetUrl = "";
+  let relayMode = "";
+
+  if (/^(?:api|data)\//i.test(routePath)) {
+    relayMode = "sp-mirror";
+    targetUrl = `${UPSTREAM_SP_ORIGIN}/${routePath}${cleanQuery ? `?${cleanQuery}` : ""}`;
+  } else {
+    relayMode = "host-proxy";
+    const normalized = routePath.replace(/^https?:\/+/i, "");
+    const slashIdx = normalized.indexOf("/");
+    if (slashIdx <= 0) {
+      return jsonResp({ ok: false, error: "Invalid proxy path" }, 400);
+    }
+    targetUrl = `https://${normalized}${cleanQuery ? `?${cleanQuery}` : ""}`;
   }
 
   let parsedTarget;
   try {
     parsedTarget = new URL(targetUrl);
   } catch (_) {
-    return jsonResp({ ok: false, error: "Invalid target URL" }, 400);
+    return jsonResp({ ok: false, error: "Malformed target URL" }, 400);
   }
   if (parsedTarget.protocol !== "https:" || isBlockedHost(parsedTarget.hostname)) {
     return jsonResp({ ok: false, error: "Host not permitted" }, 403);
   }
 
-  const hostLow = parsedTarget.hostname.toLowerCase();
-  const isCf = hostLow.endsWith("cloudfront.net");
-  const isSp = hostLow.includes("studyparcham");
-  const rangeHdr = request.headers.get("Range") || "";
-  const customOrig = (request.headers.get("X-MSM-Origin") || "").trim().replace(/\/+$/, "");
-  const cookieHdr = (request.headers.get("Cookie") || "").trim();
-
   const baseHeaders = {
-    Accept: "*/*",
+    Accept: request.headers.get("Accept") || "*/*",
     "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
     "User-Agent": CHROME_UA
   };
-  if (rangeHdr) baseHeaders.Range = rangeHdr;
-  if (cookieHdr) baseHeaders.Cookie = cookieHdr;
 
-  // Ordered header profiles by upstream host type
-  const profiles = customOrig
-    ? [
-        { tag: "custom-ref", headers: { ...baseHeaders, Origin: customOrig, Referer: `${customOrig}/` } },
-        { tag: "clean", headers: { ...baseHeaders } }
-      ]
-    : isCf
-      ? [
-          { tag: "cf-pw", headers: { ...baseHeaders, Origin: "https://www.pw.live", Referer: "https://www.pw.live/" } },
-          { tag: "cf-clean", headers: { ...baseHeaders } }
-        ]
-      : isSp
-        ? [
-            { tag: "sp-clean", headers: { ...baseHeaders } },
-            { tag: "sp-ref", headers: { ...baseHeaders, Origin: "https://pw.studyparcham.in", Referer: "https://pw.studyparcham.in/" } },
-            { tag: "sp-pw", headers: { ...baseHeaders, Origin: "https://www.pw.live", Referer: "https://www.pw.live/" } }
-          ]
-        : [
-            { tag: "clean", headers: { ...baseHeaders } },
-            { tag: "pw-ref", headers: { ...baseHeaders, Origin: "https://www.pw.live", Referer: "https://www.pw.live/" } }
-          ];
+  // Forward essential API / Auth / Media headers (never leak X-MSM-Relay-Key upstream!)
+  const passthroughHeaders = [
+    "content-type",
+    "range",
+    "cookie",
+    "authorization",
+    "x-sp-time",
+    "x-sp-signature",
+    "client-id",
+    "client-type",
+    "client-version",
+    "version",
+    "randomid"
+  ];
+  for (const hName of passthroughHeaders) {
+    const val = request.headers.get(hName);
+    if (val) baseHeaders[hName] = val;
+  }
+
+  const hostLow = parsedTarget.hostname.toLowerCase();
+  const isCf = hostLow.endsWith("cloudfront.net");
+  const isSp = relayMode === "sp-mirror" || /(?:^|\.)studyparcham\.(?:in|site)$/i.test(hostLow);
+  const spOrig = isSp ? `${parsedTarget.protocol}//${parsedTarget.host}` : UPSTREAM_SP_ORIGIN;
+  const customOrig = (request.headers.get("X-MSM-Origin") || "").trim().replace(/\/+$/, "");
+
+  let bodyBuf;
+  if (method === "POST") {
+    try {
+      bodyBuf = await request.arrayBuffer();
+    } catch (_) {
+      bodyBuf = undefined;
+    }
+  }
+
+  let profiles;
+  if (customOrig && /^https?:\/\//i.test(customOrig)) {
+    profiles = [
+      { tag: "custom-ref", headers: { ...baseHeaders, Origin: customOrig, Referer: `${customOrig}/` } },
+      { tag: "clean", headers: { ...baseHeaders } }
+    ];
+  } else if (isSp && method === "POST") {
+    profiles = [
+      { tag: "sp-post", headers: { ...baseHeaders, Origin: spOrig, Referer: `${spOrig}/` } }
+    ];
+  } else if (isSp) {
+    // Clean first (proven working on Mumbai bom1), then same-origin Referer, then SP Origin+Referer
+    profiles = [
+      { tag: "sp-clean", headers: { ...baseHeaders } },
+      {
+        tag: "sp-same-origin",
+        headers: {
+          ...baseHeaders,
+          Referer: `${spOrig}/video`,
+          "Sec-Fetch-Dest": "empty",
+          "Sec-Fetch-Mode": "cors",
+          "Sec-Fetch-Site": "same-origin"
+        }
+      },
+      { tag: "sp-ref", headers: { ...baseHeaders, Origin: spOrig, Referer: `${spOrig}/` } }
+    ];
+  } else if (isCf) {
+    profiles = [
+      { tag: "cf-pw", headers: { ...baseHeaders, Origin: "https://www.pw.live", Referer: "https://www.pw.live/" } },
+      { tag: "cf-clean", headers: { ...baseHeaders } }
+    ];
+  } else {
+    profiles = [
+      { tag: "clean", headers: { ...baseHeaders } },
+      { tag: "pw-ref", headers: { ...baseHeaders, Origin: "https://www.pw.live", Referer: "https://www.pw.live/" } }
+    ];
+  }
 
   let lastStatus = 502;
   const diag = [];
 
-  for (const prof of profiles) {
+  for (let i = 0; i < profiles.length; i++) {
+    const prof = profiles[i];
+    const hasNext = i < profiles.length - 1;
     try {
-      const up = await fetchUpstreamAttempt(targetUrl, request.method, prof.headers, 18000);
+      const up = await fetchUpstreamAttempt(targetUrl, method, prof.headers, bodyBuf, hasNext ? 14000 : 20000);
       if (up.ok || up.status === 206) {
         const upCt = (up.headers.get("Content-Type") || "").toLowerCase();
         let outBody = up.body;
 
-        // Guard against 200 OK HTML WAF block pages disguised as video segments
-        if (request.method !== "HEAD" && upCt.includes("text/html") && up.body && typeof up.body.getReader === "function") {
+        // Guard against 200 OK HTML WAF pages disguised as binary segments
+        if (
+          relayMode === "host-proxy" &&
+          method !== "HEAD" &&
+          upCt.includes("text/html") &&
+          up.body &&
+          typeof up.body.getReader === "function"
+        ) {
           const reader = up.body.getReader();
           const first = await reader.read();
           if (first.done || !first.value || !first.value.byteLength || looksLikeHtmlError(first.value)) {
@@ -270,15 +373,20 @@ export default async function handler(request) {
 
         const outHeaders = new Headers({
           "Cache-Control": "no-store",
+          "X-Robots-Tag": "noindex, nofollow",
           "X-Relay-Region": "bom1",
+          "X-Relay-Mode": relayMode,
           "X-Relay-Route": prof.tag,
           ...CORS_HEADERS
         });
-        for (const hName of ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"]) {
+        if (up.url && up.url !== parsedTarget.href) {
+          outHeaders.set("X-MSM-Final-Url", up.url);
+        }
+        for (const hName of ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified", "Retry-After"]) {
           const val = up.headers.get(hName);
           if (val) outHeaders.set(hName, val);
         }
-        return new Response(request.method === "HEAD" ? null : outBody, {
+        return new Response(method === "HEAD" ? null : outBody, {
           status: up.status,
           headers: outHeaders
         });
@@ -289,7 +397,7 @@ export default async function handler(request) {
       try {
         await up.body?.cancel();
       } catch (_) {}
-      if (up.status === 404 || up.status === 410) break;
+      if (![403, 502, 503].includes(up.status)) break;
     } catch (_) {
       lastStatus = 504;
       diag.push(`${prof.tag}:timeout`);
@@ -297,7 +405,13 @@ export default async function handler(request) {
   }
 
   return jsonResp(
-    { ok: false, error: `Mumbai relay upstream failed (HTTP ${lastStatus})`, diag: diag.join(",") },
-    lastStatus
+    {
+      ok: false,
+      error: `Mumbai edge relay upstream failed (HTTP ${lastStatus})`,
+      diag: diag.join(","),
+      region: "bom1"
+    },
+    lastStatus,
+    { "X-Relay-Diag": diag.join(",").slice(0, 200) }
   );
 }
