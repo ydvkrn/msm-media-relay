@@ -194,7 +194,7 @@ export default async function handler(request) {
   if (mode === "health" || !routePath || routePath === "health" || routePath === "__health") {
     return jsonResp({
       ok: true,
-      service: "sage-mumbai-edge-v2.4",
+      service: "sage-mumbai-edge-v2.5",
       region: "bom1",
       runtime: "edge",
       secretConfigured: expectedSecrets.length > 0,
@@ -268,6 +268,23 @@ export default async function handler(request) {
     if (val) baseHeaders[hName] = val;
   }
 
+  // Browser CORS headers forwarded ONLY for custom-origin media hosts (never alters StudyParcham profiles!)
+  const corsPassHeaders = {};
+  for (const hName of [
+    "accept-language",
+    "cache-control",
+    "pragma",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site"
+  ]) {
+    const val = request.headers.get(hName);
+    if (val) corsPassHeaders[hName] = val;
+  }
+
   const hostLow = parsedTarget.hostname.toLowerCase();
   const isCf = hostLow.endsWith("cloudfront.net");
   const isSp = relayMode === "sp-mirror" || /(?:^|\.)studyparcham\.(?:in|site)$/i.test(hostLow);
@@ -285,8 +302,11 @@ export default async function handler(request) {
 
   let profiles;
   if (customOrig && /^https?:\/\//i.test(customOrig)) {
+    const hasCustomCors = Object.keys(corsPassHeaders).length > 0;
+    const customCorsBase = hasCustomCors ? { ...baseHeaders, ...corsPassHeaders } : { ...baseHeaders };
     profiles = [
-      { tag: "custom-ref", headers: { ...baseHeaders, Origin: customOrig, Referer: `${customOrig}/` } },
+      { tag: "custom-ref", headers: { ...customCorsBase, Origin: customOrig, Referer: `${customOrig}/` } },
+      ...(hasCustomCors ? [{ tag: "custom-ref-plain", headers: { ...baseHeaders, Origin: customOrig, Referer: `${customOrig}/` } }] : []),
       { tag: "clean", headers: { ...baseHeaders } }
     ];
   } else if (isSp && method === "POST") {

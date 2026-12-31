@@ -28,6 +28,7 @@ const ALLOWED_HOST_SUFFIXES = [
   "akamaized.net",
   "akamaihd.net",
   "vidcloud.eu.org",
+  "de5.net",
   "samfygros.com",
   "streamvideo.co.in",
   "akkistudyx.in",
@@ -152,7 +153,7 @@ module.exports = async function handler(req, res) {
     res.end(
       JSON.stringify({
         ok: true,
-        service: "sage-mumbai-relay-v2.2",
+        service: "sage-mumbai-relay-v2.3",
         region: process.env.VERCEL_REGION || "bom1",
         runtime: "nodejs",
         secretConfigured: getConfiguredSecrets().length > 0,
@@ -239,6 +240,21 @@ module.exports = async function handler(req, res) {
     const v = req.headers[hName];
     if (v) fwdHeaders[hName] = Array.isArray(v) ? v.join("; ") : String(v);
   }
+  const corsFwdHeaders = {};
+  for (const hName of [
+    "accept-language",
+    "cache-control",
+    "pragma",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site"
+  ]) {
+    const v = req.headers[hName];
+    if (v) corsFwdHeaders[hName] = Array.isArray(v) ? v.join("; ") : String(v);
+  }
 
   const customOrigin = String(req.headers["x-msm-origin"] || "").trim().replace(/\/+$/, "");
   const isSpTarget = relayMode === "sp-mirror" || /(?:^|\.)studyparcham\.in$/i.test(parsedTarget.hostname);
@@ -250,8 +266,11 @@ module.exports = async function handler(req, res) {
   // then Referer-only, then PW origin fallback if upstream returns 403/502/503.
   let headerProfiles;
   if (customOrigin && /^https?:\/\//i.test(customOrigin)) {
+    const hasCustomCors = Object.keys(corsFwdHeaders).length > 0;
+    const customCorsBase = hasCustomCors ? { ...fwdHeaders, ...corsFwdHeaders } : { ...fwdHeaders };
     headerProfiles = [
-      { tag: "custom-ref", headers: { ...fwdHeaders, Origin: customOrigin, Referer: `${customOrigin}/` } },
+      { tag: "custom-ref", headers: { ...customCorsBase, Origin: customOrigin, Referer: `${customOrigin}/` } },
+      ...(hasCustomCors ? [{ tag: "custom-ref-plain", headers: { ...fwdHeaders, Origin: customOrigin, Referer: `${customOrigin}/` } }] : []),
       { tag: "clean", headers: { ...fwdHeaders } }
     ];
   } else if (isSpTarget && (method === "GET" || method === "HEAD")) {
